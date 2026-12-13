@@ -12,7 +12,31 @@ public enum VoiceState: String, Sendable, Decodable {
     case idle, connecting, waiting, queued, connected, reconnecting, ended
 }
 public enum VoiceError: Error { case alreadyStarted, notStarted, microphoneDenied, invalidCredentials, requestFailed(Int), connectionTimeout, callFailed }
-private struct AudioConnection: Decodable { let serverUrl: String; let participantToken: String }
+// SDK-private bootstrap payload; integrations only receive OpenCX credentials.
+struct AudioConnection: Decodable { let serverUrl: String; let participantToken: String }
+
+/// HTTPS OpenCX API base URL; plain HTTP only for localhost.
+func voiceAPIURL(_ value: String) throws -> URL {
+    guard let apiURL = URL(string: value),
+          apiURL.scheme == "https" || (apiURL.scheme == "http" && ["localhost", "127.0.0.1"].contains(apiURL.host ?? "")) else { throw VoiceError.invalidCredentials }
+    return apiURL
+}
+
+/// A call-control request authorized by the call's control token.
+func voiceControlRequest(session: URLSession, url: URL, controlToken: String, method: String, body: Data? = nil) async throws -> Data {
+    var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+    request.httpMethod = method
+    request.setValue("Bearer \(controlToken)", forHTTPHeaderField: "Authorization")
+    if let body {
+        request.httpBody = body
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    }
+    let (data, response) = try await session.data(for: request)
+    guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+        throw VoiceError.requestFailed((response as? HTTPURLResponse)?.statusCode ?? 0)
+    }
+    return data
+}
 private struct CallStatus: Decodable { let state: VoiceState }
 
 /// All UI callbacks run on the main actor. Keep the instance alive for the duration of the call.
@@ -60,9 +84,7 @@ public final class OpenCXVoice: NSObject {
     }
     public init(apiURL: String = "https://api.open.cx", session: URLSession = .shared,
                 getToken: @escaping @Sendable (UUID) async throws -> VoiceCredentials) throws {
-        guard let apiURL = URL(string: apiURL),
-              apiURL.scheme == "https" || (apiURL.scheme == "http" && ["localhost", "127.0.0.1"].contains(apiURL.host ?? "")) else { throw VoiceError.invalidCredentials }
-        self.apiURL = apiURL; self.session = session; self.getToken = getToken
+        self.apiURL = try voiceAPIURL(apiURL); self.session = session; self.getToken = getToken
         super.init()
     }
     public func start() async throws {
@@ -112,14 +134,7 @@ public final class OpenCXVoice: NSObject {
         guard let credentials = call.credentials else { return Data() }
         var url = apiURL.appendingPathComponent("phone/web-calls").appendingPathComponent(credentials.callId)
         if !suffix.isEmpty { url.appendPathComponent(suffix) }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
-        request.httpMethod = method
-        request.setValue("Bearer \(credentials.controlToken)", forHTTPHeaderField: "Authorization")
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw VoiceError.requestFailed((response as? HTTPURLResponse)?.statusCode ?? 0)
-        }
-        return data
+        return try await voiceControlRequest(session: session, url: url, controlToken: credentials.controlToken, method: method)
     }
     private func poll(_ call: Call) async {
         var failures = 0
